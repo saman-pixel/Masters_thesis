@@ -1,0 +1,505 @@
+import os
+import math
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
+from sklearn.mixture import GaussianMixture
+from sklearn.metrics import adjusted_rand_score
+import matplotlib.pyplot as plt
+
+# Optional: HDBSCAN (install via pip install hdbscan)
+try:
+    import hdbscan
+    HDBSCAN_AVAILABLE = True
+except Exception:
+    HDBSCAN_AVAILABLE = False
+
+# -----------------------------
+# Configuration (edit paths)
+# -----------------------------
+TASKS_CSV = "/Users/samanneupane/Downloads/alibaba-trace-2017/batch_instance_part_1.csv"
+USAGE_CSV = "/Users/samanneupane/Downloads/alibaba-trace-2017/container_usage_part_1.csv"
+
+OUTPUT_DIR = "./pipeline_outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# Clustering params
+N_CLUSTERS = 6
+BOOTSTRAP_ITER = 100
+HDB_MIN_CLUSTER_SIZE = 40
+
+# -----------------------------
+# Helpers: schema & cleaning
+# -----------------------------
+def read_with_schema(path, possible_cols=None, header=None, names=None):
+    """
+    Read CSV robustly. If header=None and names provided, use them.
+    """
+    if names is not None:
+        return pd.read_csv(path, header=header, names=names, dtype=str)
+    else:
+        return pd.read_csv(path, dtype=str)
+
+def coerce_numeric(df, cols):
+    for c in cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
+
+def detect_time_scale(series):
+    """
+    Heuristic to detect timestamp scale and return divisor to convert to seconds.
+    - if values look like microseconds (median > 1e14): divide by 1e6
+    - if values look like milliseconds (median > 1e11): divide by 1e3
+    - if values look like seconds (median ~1e9): divisor 1
+    - if values are already relative small durations, keep 1
+    This is heuristic — prints what it detects.
+    """
+    med = np.nanmedian(series.dropna().astype(float)) if len(series.dropna())>0 else 0
+    if med == 0:
+        return 1.0, "unknown"
+    if med > 1e14:
+        return 1e6, "microseconds -> seconds (div 1e6)"
+    if med > 1e11:
+        return 1e3, "milliseconds -> seconds (div 1e3)"
+    if med > 1e10:
+        return 1e3, "likely milliseconds -> seconds (div 1e3)"
+    if med > 1e9:
+        return 1.0, "seconds (no change)"
+    # small values -> assume already in seconds or relative units
+    return 1.0, "small-scale timestamps (no change)"
+
+# -----------------------------
+# Load data (with expected schemas)
+# -----------------------------
+def load_alibaba_chunks(tasks_path, usage_path):
+    # Possible columns based on Alibaba trace docs (some files differ slightly)
+    task_cols = [
+        "job_id", "task_id", "instance_index", "machine_id",
+        "start_time", "end_time", "status",
+        "plan_cpu", "plan_mem", "cpu_usage", "mem_usage"
+    ]
+
+    usage_cols = [
+        "machine_id", "container_id",
+        "cpu_util", "mem_util", "disk_io",
+        "net_in", "net_out", "cache_usage",
+        "cpu_sys", "cpu_user",
+        "page_cache_hit", "page_cache_miss"
+    ]
+
+    # Read tasks: file may be space/tab separated or CSV without header; read as csv with no header then assign if columns absent
+    try:
+        df_tasks = pd.read_csv(tasks_path, header=None, sep=r"\s+|,", engine="python", dtype=str)
+        # If the file has the correct number of columns, apply names
+        if df_tasks.shape[1] >= len(task_cols):
+            df_tasks = df_tasks.iloc[:, :len(task_cols)]
+            df_tasks.columns = task_cols
+        else:
+            # fallback: try reading with header=0
+            df_tasks = pd.read_csv(tasks_path, dtype=str)
+    except Exception:
+        df_tasks = pd.read_csv(tasks_path, dtype=str)
+
+    # Read usage
+    try:
+        df_usage = pd.read_csv(usage_path, header=None, sep=r"\s+|,", engine="python", dtype=str)
+        if df_usage.shape[1] >= len(usage_cols):
+            df_usage = df_usage.iloc[:, :len(usage_cols)]
+            df_usage.columns = usage_cols
+        else:
+            df_usage = pd.read_csv(usage_path, dtype=str)
+    except Exception:
+        df_usage = pd.read_csv(usage_path, dtype=str)
+
+    # Coerce numerics for relevant columns
+    df_tasks = coerce_numeric(df_tasks, ["start_time", "end_time", "plan_cpu", "plan_mem", "cpu_usage", "mem_usage", "machine_id"])
+    df_usage = coerce_numeric(df_usage, ["machine_id", "cpu_util", "mem_util", "disk_io", "net_in", "net_out"])
+
+    return df_tasks, df_usage
+
+# -----------------------------
+# Cleaning & feature engineering
+# -----------------------------
+def clean_and_build_features(df_tasks, df_usage):
+    # Drop rows with missing machine_id if present
+    if "machine_id" in df_tasks.columns:
+        df_tasks = df_tasks[df_tasks["machine_id"].notna()]
+
+    # Detect and normalize time scale
+    divisor, desc = detect_time_scale(df_tasks["start_time"].astype(float)) if "start_time" in df_tasks.columns else (1.0, "unknown")
+    print(f"[time scale heuristic] divisor={divisor}, note={desc}")
+    if "start_time" in df_tasks.columns:
+        df_tasks["start_time_s"] = pd.to_numeric(df_tasks["start_time"], errors="coerce") / divisor
+    else:
+        df_tasks["start_time_s"] = np.nan
+
+    if "end_time" in df_tasks.columns:
+        df_tasks["end_time_s"] = pd.to_numeric(df_tasks["end_time"], errors="coerce") / divisor
+    else:
+        df_tasks["end_time_s"] = np.nan
+
+    # Compute runtime (seconds) and filter
+    df_tasks["runtime_s"] = df_tasks["end_time_s"] - df_tasks["start_time_s"]
+    # Keep only valid positive runtimes
+    df_tasks = df_tasks[pd.to_numeric(df_tasks["runtime_s"], errors="coerce").notnull()]
+    df_tasks = df_tasks[df_tasks["runtime_s"] > 0]
+
+    # For usage, ensure numeric and sensible
+    # Some usage files have cpu as percent or absolute — we assume 0..100 as percent if values max>1
+    if "cpu_util" in df_usage.columns:
+        df_usage["cpu_util"] = pd.to_numeric(df_usage["cpu_util"], errors="coerce")
+    else:
+        df_usage["cpu_util"] = np.nan
+
+    if "mem_util" in df_usage.columns:
+        df_usage["mem_util"] = pd.to_numeric(df_usage["mem_util"], errors="coerce")
+    else:
+        df_usage["mem_util"] = np.nan
+
+    if "disk_io" in df_usage.columns:
+        df_usage["disk_io"] = pd.to_numeric(df_usage["disk_io"], errors="coerce")
+    else:
+        df_usage["disk_io"] = np.nan
+
+    # If cpu_util seems 0..1 scale, convert to 0..1 (if max <=1)
+    if df_usage["cpu_util"].max(skipna=True) <= 1.01:
+        df_usage["cpu_util_pct"] = df_usage["cpu_util"]  # assume already fraction
+    else:
+        # If it's in 0..100 range, normalize to 0..1
+        max_cpu = df_usage["cpu_util"].max(skipna=True)
+        if max_cpu > 0:
+            df_usage["cpu_util_pct"] = df_usage["cpu_util"] / 100.0
+        else:
+            df_usage["cpu_util_pct"] = df_usage["cpu_util"]
+
+    # Similar for memory
+    if df_usage["mem_util"].max(skipna=True) <= 1.01:
+        df_usage["mem_util_pct"] = df_usage["mem_util"]
+    else:
+        max_mem = df_usage["mem_util"].max(skipna=True)
+        if max_mem > 0:
+            df_usage["mem_util_pct"] = df_usage["mem_util"] / 100.0
+        else:
+            df_usage["mem_util_pct"] = df_usage["mem_util"]
+
+    # Normalize disk_io by its max to create a relative IO metric (0..1)
+    if df_usage["disk_io"].notna().any():
+        max_io = df_usage["disk_io"].max(skipna=True)
+        if (max_io is not None) and (max_io > 0):
+            df_usage["disk_io_rel"] = df_usage["disk_io"] / max_io
+        else:
+            df_usage["disk_io_rel"] = df_usage["disk_io"]
+    else:
+        df_usage["disk_io_rel"] = np.nan
+
+    # Build per-task features by merging task <-> usage on machine_id (inner join)
+    # This maps each task to the machine's current usage snapshot(s); we aggregate usage per machine id via mean
+    usage_agg = df_usage.groupby("machine_id").agg({
+        "cpu_util_pct": "mean",
+        "mem_util_pct": "mean",
+        "disk_io_rel": "mean"
+    }).reset_index().rename(columns={
+        "cpu_util_pct": "cpu_mean",
+        "mem_util_pct": "mem_mean",
+        "disk_io_rel": "io_mean"
+    })
+
+    df = df_tasks.merge(usage_agg, on="machine_id", how="left")
+
+    # Fill missing usage with 0 (or NA depending on your preference)
+    df["cpu_mean"] = df["cpu_mean"].fillna(0.0)
+    df["mem_mean"] = df["mem_mean"].fillna(0.0)
+    df["io_mean"] = df["io_mean"].fillna(0.0)
+
+    # Add burstiness approximations using usage std per machine (if df_usage contains timestamps this can be improved)
+    usage_stats = df_usage.groupby("machine_id").agg({
+        "cpu_util_pct": ["std", "mean"],
+        "disk_io_rel": ["std", "mean"]
+    })
+    # flatten columns
+    usage_stats.columns = ["_".join(col).strip() for col in usage_stats.columns.values]
+    usage_stats = usage_stats.reset_index().rename(columns={
+        "cpu_util_pct_std": "cpu_std",
+        "cpu_util_pct_mean": "cpu_mean2",
+        "disk_io_rel_std": "io_std",
+        "disk_io_rel_mean": "io_mean2"
+    })
+    df = df.merge(usage_stats[["machine_id", "cpu_std", "io_std"]], on="machine_id", how="left")
+    df["cpu_std"] = df["cpu_std"].fillna(0.0)
+    df["io_std"] = df["io_std"].fillna(0.0)
+
+    # Final feature columns
+    df["runtime_s"] = df["runtime_s"].astype(float)
+    df["cpu_mean"] = df["cpu_mean"].astype(float)
+    df["mem_mean"] = df["mem_mean"].astype(float)
+    df["io_mean"] = df["io_mean"].astype(float)
+    df["cpu_std"] = df["cpu_std"].astype(float)
+    df["io_std"] = df["io_std"].astype(float)
+
+    return df, df_usage
+
+# -----------------------------
+# Metrics computations
+# -----------------------------
+def runtime_stabilization(series_runtime):
+    if series_runtime.isna().all():
+        return float("nan")
+    mean = series_runtime.mean()
+    std = series_runtime.std()
+    if mean == 0 or np.isnan(mean):
+        return float("nan")
+    return 1.0 - (std / mean)
+
+def resource_normalization(df_usage):
+    cpu_norm = df_usage["cpu_util_pct"].mean() if "cpu_util_pct" in df_usage.columns else np.nan
+    mem_norm = df_usage["mem_util_pct"].mean() if "mem_util_pct" in df_usage.columns else np.nan
+    return cpu_norm, mem_norm
+
+def io_rate(df_usage):
+    # Using relative IO metric
+    return df_usage["disk_io_rel"].mean() if "disk_io_rel" in df_usage.columns else np.nan
+
+def burstiness(series):
+    if series.mean() == 0 or np.isnan(series.mean()):
+        return float("nan")
+    return series.std() / series.mean()
+
+def latency_sensitivity(df_merged):
+    # Here sensitivity = std(runtime) / mean(runtime) as proxy (or correlate runtime vs cpu_mean)
+    if "runtime_s" not in df_merged or df_merged["runtime_s"].isna().all():
+        return float("nan")
+    val = df_merged["runtime_s"].std() / df_merged["runtime_s"].mean() if df_merged["runtime_s"].mean() != 0 else float("nan")
+    # add correlation alternative
+    corr = None
+    if "cpu_mean" in df_merged:
+        try:
+            corr = df_merged["runtime_s"].corr(df_merged["cpu_mean"])
+        except Exception:
+            corr = None
+    return {"sensitivity_ratio": val, "runtime_cpu_corr": corr}
+
+# -----------------------------
+# PCA & Clustering & Bootstrap
+# -----------------------------
+def run_pca_3d(X, savepath=None):
+    scaler = StandardScaler()
+    Xs = scaler.fit_transform(X)
+    pca = PCA(n_components=3, random_state=42)
+    Xp = pca.fit_transform(Xs)
+    if savepath:
+        np.save(os.path.join(savepath, "pca_components.npy"), pca.components_)
+        np.save(os.path.join(savepath, "pca_explained_ratio.npy"), pca.explained_variance_ratio_)
+    return Xp, pca
+
+def plot_pca_3d(Xp, labels=None, title="3D PCA", savepath=None):
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    if labels is None:
+        ax.scatter(Xp[:,0], Xp[:,1], Xp[:,2], s=6)
+    else:
+        # color by labels (convert -1/NaN to gray)
+        unique = np.unique(labels)
+        for lab in unique:
+            mask = labels == lab
+            if lab == -1:
+                ax.scatter(Xp[mask,0], Xp[mask,1], Xp[mask,2], s=6, label="noise/-1", alpha=0.6)
+            else:
+                ax.scatter(Xp[mask,0], Xp[mask,1], Xp[mask,2], s=6, label=str(lab), alpha=0.7)
+        ax.legend(loc="best", fontsize="small", markerscale=3)
+    ax.set_xlabel("PC1"); ax.set_ylabel("PC2"); ax.set_zlabel("PC3")
+    ax.set_title(title)
+    if savepath:
+        out = os.path.join(savepath, title.replace(" ", "_") + ".png")
+        plt.savefig(out, dpi=150, bbox_inches="tight")
+    plt.show()
+
+def fit_cluster_models(X, n_clusters=N_CLUSTERS):
+    scaler = StandardScaler()
+    Xs = scaler.fit_transform(X)
+
+    models = {}
+
+    # KMeans
+    kmeans = KMeans(n_clusters=n_clusters, n_init=20, random_state=42)
+    km_labels = kmeans.fit_predict(Xs)
+    models["kmeans"] = {"model": kmeans, "labels": km_labels}
+
+    # GMM
+    gmm = GaussianMixture(n_components=n_clusters, covariance_type="full", random_state=42)
+    gmm_labels = gmm.fit_predict(Xs)
+    models["gmm"] = {"model": gmm, "labels": gmm_labels}
+
+    # HDBSCAN - only if available
+    if HDBSCAN_AVAILABLE:
+        hdb = hdbscan.HDBSCAN(min_cluster_size=HDB_MIN_CLUSTER_SIZE, prediction_data=True)
+        hdb_labels = hdb.fit_predict(Xs)
+        models["hdbscan"] = {"model": hdb, "labels": hdb_labels}
+    else:
+        print("[warning] HDBSCAN not installed; skipping HDBSCAN")
+
+    return models, scaler
+
+def bootstrap_ari(X, labels_ref, model_name, model_obj, scaler=None, n_iter=100):
+    """
+    Bootstrap ARI: sample with replacement, fit model on bootstrap sample, predict on original (or use approx predict for HDBSCAN)
+    labels_ref: reference labels on original X (array)
+    model_name: "kmeans" | "gmm" | "hdbscan"
+    model_obj: fitted sklearn/hdbscan object (used only for params)
+    scaler: fitted StandardScaler used to scale X (if None, we'll fit per-bootstrap)
+    """
+    ari_scores = []
+    X = X.copy()
+    n = X.shape[0]
+
+    for i in range(n_iter):
+        idx = np.random.choice(n, size=n, replace=True)
+        Xb = X[idx]
+
+        try:
+            # scale
+            if scaler is None:
+                sc = StandardScaler().fit(Xb)
+                Xb_s = sc.transform(Xb)
+                Xs_full = sc.transform(X)
+            else:
+                sc = scaler
+                Xb_s = sc.transform(Xb)
+                Xs_full = sc.transform(X)
+
+            if model_name == "kmeans":
+                mb = KMeans(n_clusters=model_obj.n_clusters, n_init=10).fit(Xb_s)
+                lb = mb.predict(Xs_full)
+            elif model_name == "gmm":
+                mb = GaussianMixture(n_components=model_obj.n_components, covariance_type='full').fit(Xb_s)
+                lb = mb.predict(Xs_full)
+            elif model_name == "hdbscan" and HDBSCAN_AVAILABLE:
+                mb = hdbscan.HDBSCAN(min_cluster_size=getattr(model_obj, "min_cluster_size", HDB_MIN_CLUSTER_SIZE),
+                                     prediction_data=True).fit(Xb_s)
+                # approximate predict returns (labels, strengths)
+                lb = hdbscan.prediction.approximate_predict(mb, Xs_full)[0]
+            else:
+                continue
+
+            ari = adjusted_rand_score(labels_ref, lb)
+            ari_scores.append(ari)
+        except Exception:
+            continue
+
+    return np.array(ari_scores)
+
+# -----------------------------
+# Semantic mapping
+# -----------------------------
+def semantic_label_row(row):
+    rt = row.get("runtime_s", np.nan)
+    cpu = row.get("cpu_mean", np.nan)
+    io = row.get("io_mean", np.nan)
+    # rules based on your mapping
+    # Emergency: tiny, latency-critical (runtime small, low cpu but latency sensitive)
+    if pd.notna(rt) and rt < 1.0 and (pd.isna(cpu) or cpu < 0.2):
+        return "Emergency"
+    # Real-time: short runtime, moderate CPU
+    if pd.notna(rt) and rt < 10.0 and (pd.notna(cpu) and cpu < 0.6):
+        return "Real-time"
+    # Streaming: long active, I/O-intensive
+    if pd.notna(rt) and rt > 30.0 and (pd.notna(io) and io > 0.6):
+        return "Streaming"
+    # ML Inference: high CPU/GPU usage (approx via cpu_mean)
+    if pd.notna(cpu) and cpu > 0.75:
+        return "ML Inference"
+    # Background: long runtime, low intensity
+    if pd.notna(rt) and rt > 100.0 and (pd.isna(cpu) or cpu < 0.5):
+        return "Background"
+    return "Unknown/Other"
+
+# -----------------------------
+# Orchestrator
+# -----------------------------
+def run_full_pipeline(tasks_csv=TASKS_CSV, usage_csv=USAGE_CSV, output_dir=OUTPUT_DIR):
+    print("Loading data...")
+    df_tasks, df_usage = load_alibaba_chunks(tasks_csv, usage_csv)
+    print(f"Tasks: {len(df_tasks)} rows, Usage: {len(df_usage)} rows")
+
+    print("Cleaning & building features...")
+    df, df_usage = clean_and_build_features(df_tasks, df_usage)
+
+    print("Feature snapshot:")
+    print(df[["runtime_s", "cpu_mean", "mem_mean", "io_mean", "cpu_std", "io_std"]].describe().T)
+
+    # Compute metrics
+    metrics = {}
+    metrics["runtime_stabilization"] = runtime_stabilization(df["runtime_s"])
+    metrics["cpu_normalized"], metrics["mem_normalized"] = resource_normalization(df_usage)
+    metrics["io_rate"] = io_rate(df_usage)
+    metrics["cpu_burstiness"] = burstiness(df["cpu_mean"])  # per-task aggregated cpu mean burstiness
+    metrics["io_burstiness"] = burstiness(df["io_mean"])
+    metrics["latency_sensitivity"] = latency_sensitivity(df)  # returns dict
+
+    print("\n=== Metrics ===")
+    for k, v in metrics.items():
+        print(f"{k}: {v}")
+
+    # Save metrics to CSV/JSON
+    metrics_out = os.path.join(output_dir, "metrics_summary.json")
+    pd.Series({k: (v if not isinstance(v, dict) else str(v)) for k, v in metrics.items()}).to_json(metrics_out)
+    print(f"Saved metrics summary to {metrics_out}")
+
+    # PCA (3D)
+    feat_cols = ["runtime_s", "cpu_mean", "mem_mean", "io_mean", "cpu_std", "io_std"]
+    X = df[feat_cols].fillna(0.0).values
+    Xp, pca = run_pca_3d(X, savepath=output_dir)
+    plot_pca_3d(Xp, labels=None, title="PCA_3D_AllPoints", savepath=output_dir)
+
+    # Fit clustering models
+    print("Fitting clustering models...")
+    models, scaler = fit_cluster_models(df[feat_cols].fillna(0.0).values, n_clusters=N_CLUSTERS)
+    # attach labels to df
+    for name, info in models.items():
+        df[f"label_{name}"] = info["labels"]
+
+    # Save clustered PCA plot per method
+    for name, info in models.items():
+        plot_pca_3d(Xp, labels=info["labels"], title=f"PCA_3D_{name}", savepath=output_dir)
+
+    # Bootstrap ARI for stability
+    print("Bootstrapping ARI (this may take some time)...")
+    ari_results = {}
+    for name, info in models.items():
+        ari = bootstrap_ari(df[feat_cols].fillna(0.0).values, info["labels"], name, info["model"], scaler=scaler, n_iter=BOOTSTRAP_ITER)
+        ari_results[name] = {
+            "ari_mean": float(np.nanmean(ari)) if len(ari)>0 else np.nan,
+            "ari_std": float(np.nanstd(ari)) if len(ari)>0 else np.nan,
+            "ari_samples": ari.tolist()
+        }
+        print(f"{name} ARI mean={ari_results[name]['ari_mean']:.3f}, std={ari_results[name]['ari_std']:.3f}")
+
+    # Semantic labeling
+    df["semantic_class"] = df.apply(semantic_label_row, axis=1)
+    print("Semantic class distribution:")
+    print(df["semantic_class"].value_counts())
+
+    # Save outputs
+    df_out_path = os.path.join(output_dir, "features_with_labels.csv")
+    df.to_csv(df_out_path, index=False)
+    print(f"Saved labeled features to {df_out_path}")
+
+    ari_out_path = os.path.join(output_dir, "ari_results.json")
+    pd.Series(ari_results).to_json(ari_out_path)
+    print(f"Saved ARI results to {ari_out_path}")
+
+    return {
+        "metrics": metrics,
+        "ari_results": ari_results,
+        "df": df,
+        "pca": pca
+    }
+
+# -----------------------------
+# Run if executed as script
+# -----------------------------
+if __name__ == "__main__":
+    results = run_full_pipeline()
+    print("Pipeline finished.")

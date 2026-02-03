@@ -1,0 +1,5 @@
+Rows raw: 16094655
+Rows clean: 307073
+Rows dropped: 15787582
+Empty columns raw: 0
+Empty columns clean: 1
